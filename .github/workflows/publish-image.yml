@@ -95,21 +95,18 @@ jobs:
           CHECKSUM: ${{ steps.release.outputs.checksum }}
         run: |
           set -euo pipefail
-          if ! curl --fail --silent --show-error --proto '=https' --max-time 30 \
-            --header 'Cache-Control: no-cache' \
-            "https://api.peakurl.org/v1/update?release_check=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" |
-            jq -e --arg version "$VERSION" --arg url "$PACKAGE_URL" --arg sha "$CHECKSUM" \
-              '.version == $version and .packageUrl == $url and .checksumSha256 == $sha' >/dev/null; then
-            echo "::error::The approved package is not the current published release."
-            exit 1
-          fi
-
-          public_package="$(mktemp)"
-          trap 'rm -f "$public_package"' EXIT
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --max-time 60 --output "$public_package" https://releases.peakurl.org/latest.zip
-          if [[ "$(sha256sum "$public_package" | cut -d ' ' -f 1)" != "$CHECKSUM" ]]; then
-            echo "::error::The current public package does not match the approved checksum."
+          manifest="$(mktemp)"
+          trap 'rm -f "$manifest"' EXIT
+          response="$(curl --disable --silent --show-error --proto '=https' --max-time 30 \
+            --header 'Cache-Control: no-cache' --output "$manifest" \
+            --write-out '%{http_code} %header{cf-mitigated}' \
+            "https://api.peakurl.org/v1/update?release_check=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")"
+          if [[ "$response" == '403 challenge' ]]; then
+            echo 'Cloudflare challenged the update API. The package will be checked directly against the current release in R2.'
+          elif [[ "$response" != '200 ' ]] || ! jq -e --arg version "$VERSION" --arg url "$PACKAGE_URL" \
+            --arg sha "$CHECKSUM" '.version == $version and .packageUrl == $url and .checksumSha256 == $sha' \
+            "$manifest" >/dev/null; then
+            echo '::error::The approved package is not the current published release.'
             exit 1
           fi
 
