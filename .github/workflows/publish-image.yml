@@ -1,36 +1,75 @@
 name: Containers
+run-name: PeakURL ${{ inputs.image_tag }} · ${{ inputs.release_sha256 }}
 
 on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: Image tag to publish
+        description: Approved release version.
         required: true
-        default: latest
+        type: string
       release_url:
-        description: PeakURL release archive URL
+        description: Exact versioned package URL.
         required: true
-        default: https://releases.peakurl.org/latest.zip
+        type: string
       release_sha256:
-        description: Optional SHA256 checksum for the release archive
-        required: false
-        default: ""
+        description: Approved package SHA-256.
+        required: true
+        type: string
 
 jobs:
   publish:
+    concurrency:
+      group: publish-image
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
     steps:
+      - name: Authorize Publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Core dispatches with the release owner's account.
+          if [[ "$GITHUB_REPOSITORY" != "PeakURL/containers" || "$GITHUB_REF" != "refs/heads/main" ||
+            "$GITHUB_ACTOR_ID" != "7280837" || "$GITHUB_TRIGGERING_ACTOR" != "$GITHUB_ACTOR" ]]; then
+            echo "::error::Only the release owner may publish or rerun publication from main."
+            exit 1
+          fi
+
+      - name: Validate Release Inputs
+        id: release
+        shell: bash
+        env:
+          VERSION: ${{ inputs.image_tag }}
+          PACKAGE_URL: ${{ inputs.release_url }}
+          CHECKSUM: ${{ inputs.release_sha256 }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Supply a stable release version."
+            exit 1
+          fi
+          if [[ "$PACKAGE_URL" != "https://releases.peakurl.org/package/peakurl-$VERSION.zip" ]]; then
+            echo "::error::The package URL does not match the release version."
+            exit 1
+          fi
+          if [[ ! "$CHECKSUM" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Supply the approved package SHA-256."
+            exit 1
+          fi
+          {
+            echo "version=$VERSION"
+            echo "package_url=$PACKAGE_URL"
+            echo "checksum=$CHECKSUM"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Check out repository
         uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          persist-credentials: false
 
       - name: Resolve Docker Hub settings
         id: dockerhub
@@ -43,19 +82,44 @@ jobs:
 
           NAMESPACE="${DOCKERHUB_NAMESPACE:-peakurl}"
           USERNAME="${DOCKERHUB_USERNAME:-$NAMESPACE}"
-          IMAGE_NAME="docker.io/${NAMESPACE}/peakurl"
-
           {
-            echo "namespace=$NAMESPACE"
             echo "username=$USERNAME"
-            echo "image_name=$IMAGE_NAME"
+            echo "image_name=docker.io/$NAMESPACE/peakurl"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Resolve build inputs and download release archive
+      - name: Verify the Current Release
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PACKAGE_URL: ${{ steps.release.outputs.package_url }}
+          CHECKSUM: ${{ steps.release.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          if ! curl --fail --silent --show-error --proto '=https' --max-time 30 \
+            --header 'Cache-Control: no-cache' \
+            "https://api.peakurl.org/v1/update?release_check=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" |
+            jq -e --arg version "$VERSION" --arg url "$PACKAGE_URL" --arg sha "$CHECKSUM" \
+              '.version == $version and .packageUrl == $url and .checksumSha256 == $sha' >/dev/null; then
+            echo "::error::The approved package is not the current published release."
+            exit 1
+          fi
+
+          public_package="$(mktemp)"
+          trap 'rm -f "$public_package"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 60 --output "$public_package" https://releases.peakurl.org/latest.zip
+          if [[ "$(sha256sum "$public_package" | cut -d ' ' -f 1)" != "$CHECKSUM" ]]; then
+            echo "::error::The current public package does not match the approved checksum."
+            exit 1
+          fi
+
+      - name: Download and Verify the Release Package
         id: build
         shell: bash
         env:
-          DOCKERHUB_IMAGE_NAME: ${{ steps.dockerhub.outputs.image_name }}
+          VERSION: ${{ steps.release.outputs.version }}
+          CHECKSUM: ${{ steps.release.outputs.checksum }}
+          IMAGE_NAME: ${{ steps.dockerhub.outputs.image_name }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
@@ -64,62 +128,40 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
+          archive="peakurl-$VERSION.zip"
+          endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          latest="$(mktemp)"
+          trap 'rm -f "$latest"' EXIT
 
-          IMAGE_TAG="${{ inputs.image_tag }}"
-          RELEASE_URL="${{ inputs.release_url }}"
-          INPUT_SHA256="${{ inputs.release_sha256 }}"
-
-          ARCHIVE_FILENAME="peakurl-${IMAGE_TAG}.zip"
-          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-
-          if [ -n "$RELEASE_URL" ]; then
-            ARCHIVE_KEY="$(echo "$RELEASE_URL" | sed -E 's|^https?://[^/]+/||')"
-          elif [ "$IMAGE_TAG" = "latest" ]; then
-            ARCHIVE_KEY="latest.zip"
-          else
-            ARCHIVE_KEY="package/peakurl-${IMAGE_TAG}.zip"
-          fi
-
-          echo "Downloading archive from R2: s3://${R2_BUCKET}/${ARCHIVE_KEY} -> ${ARCHIVE_FILENAME}"
-          aws s3 cp "s3://${R2_BUCKET}/${ARCHIVE_KEY}" "$ARCHIVE_FILENAME" --endpoint-url "$R2_ENDPOINT"
-
-          COMPUTED_SHA256="$(sha256sum "$ARCHIVE_FILENAME" | awk '{print $1}')"
-
-          if [ -n "$INPUT_SHA256" ] && [ "$INPUT_SHA256" != "$COMPUTED_SHA256" ]; then
-            echo "SHA256 mismatch for ${ARCHIVE_FILENAME}!" >&2
-            echo "Expected: $INPUT_SHA256" >&2
-            echo "Computed: $COMPUTED_SHA256" >&2
+          aws s3 cp "s3://$R2_BUCKET/latest.zip" "$latest" --endpoint-url "$endpoint" --only-show-errors
+          if [[ "$(sha256sum "$latest" | cut -d ' ' -f 1)" != "$CHECKSUM" ]]; then
+            echo "::error::The latest release has changed. Rolling image tags were not updated."
             exit 1
           fi
 
-          RELEASE_SHA256="$COMPUTED_SHA256"
-          echo "Verified release archive ${ARCHIVE_FILENAME} (SHA-256: ${RELEASE_SHA256})"
-
-          TAG_ALIASES="$IMAGE_TAG"
-          if [[ "$IMAGE_TAG" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            TAG_ALIASES="$IMAGE_TAG"$'\n'"${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"$'\n'"${BASH_REMATCH[1]}"$'\nlatest'
+          aws s3 cp "s3://$R2_BUCKET/package/$archive" "$archive" --endpoint-url "$endpoint" --only-show-errors
+          if [[ "$(sha256sum "$archive" | cut -d ' ' -f 1)" != "$CHECKSUM" ]]; then
+            echo "::error::The package does not match the approved checksum."
+            exit 1
+          fi
+          if [[ "$(unzip -p "$archive" .version)" != "$VERSION" ]]; then
+            echo "::error::The archive version does not match the approved version."
+            exit 1
           fi
 
-          REGISTRY_TAGS=""
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            REGISTRY_TAGS="${REGISTRY_TAGS}${DOCKERHUB_IMAGE_NAME}:$tag"$'\n'
-          done < <(printf '%s\n' "$TAG_ALIASES")
-
-          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-
           {
-            echo "image_tag=$IMAGE_TAG"
-            echo "archive_file=$ARCHIVE_FILENAME"
-            echo "release_sha256=$RELEASE_SHA256"
-            echo "build_date=$BUILD_DATE"
-            echo "tag_aliases<<EOF"
-            echo "$TAG_ALIASES"
-            echo "EOF"
+            echo "archive_file=$archive"
             echo "registry_tags<<EOF"
-            echo "$REGISTRY_TAGS"
+            printf '%s:%s\n' "$IMAGE_NAME" "$VERSION" "$IMAGE_NAME" "${VERSION%.*}" \
+              "$IMAGE_NAME" "${VERSION%%.*}" "$IMAGE_NAME" latest
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
       - name: Log in to Docker Hub
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
@@ -139,6 +181,6 @@ jobs:
           cache-from: type=gha,scope=peakurl-image
           cache-to: type=gha,mode=max,scope=peakurl-image
           build-args: |
-            PEAKURL_VERSION=${{ steps.build.outputs.image_tag }}
+            PEAKURL_VERSION=${{ steps.release.outputs.version }}
             PEAKURL_ARCHIVE_FILE=${{ steps.build.outputs.archive_file }}
-            PEAKURL_RELEASE_SHA256=${{ steps.build.outputs.release_sha256 }}
+            PEAKURL_RELEASE_SHA256=${{ steps.release.outputs.checksum }}

@@ -10,7 +10,6 @@ LABEL org.opencontainers.image.url="https://peakurl.org"
 LABEL org.opencontainers.image.documentation="https://github.com/PeakURL/containers"
 LABEL org.opencontainers.image.source="https://github.com/PeakURL/containers"
 LABEL org.opencontainers.image.version="${PEAKURL_VERSION}"
-LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.vendor="PeakURL"
 
 WORKDIR /var/www/html

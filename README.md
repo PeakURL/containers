@@ -262,8 +262,8 @@ docker compose up -d
 For `docker run`, pull the new image and recreate the container with the same
 volume and environment settings.
 
-When a new PeakURL release is published, a matching container image is published
-separately. Existing containers keep running their current image tag until you
+The image build verifies the versioned release ZIP against its SHA-256
+checksum. Existing containers keep running their current image tag until you
 pull the new tag and recreate them.
 
 Because this image stores the full app tree in `./data/peakurl`, pulling a new
@@ -273,4 +273,5 @@ or clear `./data/peakurl` before starting the updated container.
 
 ## License
 
-PeakURL is released under the [MIT License](https://github.com/PeakURL/PeakURL/blob/main/LICENSE).
+See the `LICENSE` and `CREDITS.txt` shipped with the PeakURL version in the
+image for its application license and third-party notices.
